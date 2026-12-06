@@ -1,0 +1,124 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function callerEmail() {
+      return request.auth.token.email is string
+        ? request.auth.token.email.lower()
+        : "__none__";
+    }
+    function boardData(boardId) {
+      return get(/databases/$(database)/documents/boards/$(boardId)).data;
+    }
+    function canSeeBoard(data) {
+      return signedIn() && (
+        data.accessUids.hasAny([request.auth.uid]) ||
+        data.linkSharing == true ||
+        data.inviteEmails.hasAny([callerEmail()])
+      );
+    }
+    function canEditContent(boardId) {
+      let data = boardData(boardId);
+      return signedIn() && (
+        data.accessUids.hasAny([request.auth.uid]) ||
+        data.linkSharing == true
+      );
+    }
+    function joinOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(["accessUids", "editorEmails", "updatedAt"]);
+    }
+    function addsOnlySelf() {
+      return request.resource.data.accessUids.hasAll(resource.data.accessUids)
+        && request.resource.data.accessUids.size() == resource.data.accessUids.size() + 1
+        && request.resource.data.accessUids.hasAny([request.auth.uid])
+        && !resource.data.accessUids.hasAny([request.auth.uid]);
+    }
+    function editorMapOnlySelf() {
+      return request.resource.data.editorEmails
+        .diff(resource.data.editorEmails)
+        .affectedKeys()
+        .hasOnly([request.auth.uid])
+        && request.resource.data.editorEmails[request.auth.uid] == callerEmail();
+    }
+    function canJoin() {
+      return signedIn()
+        && callerEmail() != "__none__"
+        && joinOnly()
+        && addsOnlySelf()
+        && editorMapOnlySelf()
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.linkSharing == resource.data.linkSharing
+        && (
+          resource.data.linkSharing == true ||
+          resource.data.inviteEmails.hasAny([callerEmail()])
+        );
+    }
+
+    match /boards/{boardId} {
+      allow read: if canSeeBoard(resource.data);
+      allow create: if signedIn()
+        && callerEmail() != "__none__"
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerEmail == callerEmail()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 80
+        && request.resource.data.linkSharing == false
+        && request.resource.data.accessUids.size() == 1
+        && request.resource.data.accessUids.hasAny([request.auth.uid])
+        && request.resource.data.inviteEmails.size() == 0
+        && request.resource.data.editorEmails.size() == 0;
+      allow update: if signedIn() && (
+        (
+          resource.data.ownerId == request.auth.uid
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.ownerEmail == resource.data.ownerEmail
+          && request.resource.data.title is string
+          && request.resource.data.title.size() > 0
+          && request.resource.data.title.size() <= 80
+          && request.resource.data.linkSharing is bool
+          && request.resource.data.accessUids.size() < 300
+          && request.resource.data.accessUids.hasAny([resource.data.ownerId])
+        ) || canJoin()
+      );
+      allow delete: if signedIn() && resource.data.ownerId == request.auth.uid;
+
+      match /items/{itemId} {
+        allow read: if canSeeBoard(boardData(boardId));
+        allow create, update: if canEditContent(boardId)
+          && request.resource.data.type in ["stroke", "shape", "text", "sticky", "image", "node", "frame"]
+          && request.resource.size() < 900000
+          && (!("src" in request.resource.data) || request.resource.data.src.size() < 900000)
+          && (!("points" in request.resource.data) || request.resource.data.points.size() < 8000);
+        allow delete: if canEditContent(boardId);
+      }
+
+      match /edges/{edgeId} {
+        allow read: if canSeeBoard(boardData(boardId));
+        allow create, update: if canEditContent(boardId)
+          && request.resource.data.from is string
+          && request.resource.data.to is string
+          && (!("label" in request.resource.data) || request.resource.data.label.size() < 200);
+        allow delete: if canEditContent(boardId);
+      }
+
+      match /presence/{uid} {
+        allow read: if canSeeBoard(boardData(boardId));
+        allow create, update: if canEditContent(boardId)
+          && request.auth.uid == uid
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.name is string
+          && request.resource.data.name.size() < 80
+          && request.resource.data.x is number
+          && request.resource.data.y is number
+          && request.resource.data.laser is bool
+          && request.resource.data.color is string
+          && request.resource.data.points.size() < 24;
+        allow delete: if signedIn() && request.auth.uid == uid;
+      }
+    }
+  }
+}
